@@ -30,6 +30,199 @@ A conversational AI chatbot built with FastAPI, LangGraph, FAISS, and a HuggingF
 
 ---
 
+## Architecture
+
+### System Overview
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                     Streamlit UI  :8501                     │
+│                                                             │
+│  ┌─────────────┐        ┌──────────────────────────────┐   │
+│  │   Sidebar   │        │          Chat Area           │   │
+│  │─────────────│        │──────────────────────────────│   │
+│  │ Upload PDF  │        │  User message                │   │
+│  │   / .txt    │        │  ↓                           │   │
+│  │             │        │  Streaming tokens (SSE)      │   │
+│  │ Active doc  │        │  ↓                           │   │
+│  │ Tool list   │        │  Tool call expanders         │   │
+│  │ Clear chat  │        │  (collapsible, per tool use) │   │
+│  └─────────────┘        └──────────────────────────────┘   │
+└───────────────┬─────────────────────┬───────────────────────┘
+                │ POST /upload        │ POST /chat (SSE stream)
+                ▼                     ▼
+┌─────────────────────────────────────────────────────────────┐
+│                    FastAPI Backend  :8000                    │
+│                                                             │
+│   /upload                          /chat                    │
+│   ────────                         ──────                   │
+│   parse → chunk → embed            load session history     │
+│         → FAISS store              → run LangGraph agent    │
+│         → return doc_id            → stream SSE events      │
+│                                    → save session history   │
+└───────────────┬─────────────────────┬───────────────────────┘
+                │                     │
+      ┌─────────▼──────┐    ┌─────────▼──────────────────────┐
+      │  RAG Pipeline  │    │       LangGraph Agent          │
+      │────────────────│    │────────────────────────────────│
+      │ sentence-      │    │  Qwen2.5-7B-Instruct (HF API) │
+      │ transformers   │    │  + 3 bound tools               │
+      │ (local embeds) │    │                                │
+      │                │    │  START → [agent] → [tools]     │
+      │ FAISS index    │◄───│             ↑___________|      │
+      │ (disk-backed)  │    │         → END                  │
+      └────────────────┘    └────────────┬───────────────────┘
+                                         │ tool calls
+                            ┌────────────▼───────────────────┐
+                            │           Tools                │
+                            │  search_documents → FAISS      │
+                            │  web_search       → Tavily API │
+                            │  calculate        → AST eval   │
+                            └────────────────────────────────┘
+```
+
+---
+
+### Flow 1 — Document Upload
+
+When a user uploads a file, it goes through a 4-step pipeline before being stored:
+
+```
+User uploads file (PDF or .txt)
+        │
+        ▼
+┌───────────────┐
+│  Parse file   │  pypdf for PDF → extracts text page by page
+│               │  .txt → decoded as UTF-8
+└───────┬───────┘
+        │  raw text string
+        ▼
+┌───────────────┐
+│  Chunk text   │  Split into 500-character windows
+│               │  with 50-character overlap between chunks
+│               │  (overlap preserves context at boundaries)
+└───────┬───────┘
+        │  list of ~N chunks
+        ▼
+┌───────────────┐
+│  Embed chunks │  sentence-transformers: all-MiniLM-L6-v2
+│               │  runs locally, no API key needed
+│               │  produces 384-dim float vectors
+└───────┬───────┘
+        │  numpy array of embeddings
+        ▼
+┌───────────────┐
+│  Store in     │  FAISS IndexFlatL2 (exact L2 nearest-neighbour)
+│  FAISS index  │  index + raw chunks saved to disk as:
+│               │    faiss_index/<doc_id>.index
+│               │    faiss_index/<doc_id>.chunks
+└───────┬───────┘
+        │
+        ▼
+  {"document_id": "uuid", "chunks_stored": N}
+```
+
+The `document_id` is a UUID returned to the frontend and included in every subsequent chat request so the agent knows which index to search.
+
+---
+
+### Flow 2 — Chat & Agent Loop
+
+Every `/chat` request runs the full LangGraph agent loop:
+
+```
+POST /chat  { session_id, message, document_id }
+        │
+        ├─ load conversation history (in-memory store, keyed by session_id)
+        ├─ append new HumanMessage
+        │
+        ▼
+┌─────────────────────────────────────────────────────────┐
+│                   LangGraph StateGraph                  │
+│                                                         │
+│   state = { messages: [SystemMsg, ...history, HumanMsg] }
+│                                                         │
+│   ┌──────────┐   always    ┌──────────┐                │
+│   │  START   │────────────►│  agent   │                │
+│   └──────────┘             │  node    │                │
+│                            └────┬─────┘                │
+│                                 │                       │
+│                   tools_condition (checks tool_calls)   │
+│                        │              │                 │
+│                 has tool calls    no tool calls         │
+│                        │              │                 │
+│                        ▼              ▼                 │
+│                  ┌──────────┐      ┌─────┐             │
+│                  │  tools   │      │ END │             │
+│                  │  node    │      └─────┘             │
+│                  └────┬─────┘                          │
+│                       │  tool results appended          │
+│                       └──────────► agent node (loop)   │
+└─────────────────────────────────────────────────────────┘
+        │
+        │  agent produces final AIMessage
+        ▼
+  stream tokens → SSE → Streamlit
+  save [HumanMessage, AIMessage] to session history
+```
+
+**The agent node** prepends the system prompt on every invocation if it isn't already the first message, then calls `llm_with_tools.invoke(messages)`. The LLM returns either a plain text response or a response with one or more `tool_calls` attached.
+
+**The tools node** is LangGraph's built-in `ToolNode` — it inspects the tool_calls on the last AI message, executes each tool, and appends a `ToolMessage` per result back into the state.
+
+**The loop** continues until the LLM produces a response with no tool calls, at which point `tools_condition` routes to END.
+
+---
+
+### Flow 3 — Tool Decision Examples
+
+The LLM autonomously decides which tool (if any) to call based on the user's message:
+
+| User message | Tool called | Why |
+|---|---|---|
+| `"What is the capital of France?"` | *(none)* | LLM knows this from training data |
+| `"Summarize the uploaded report"` | `search_documents` | Needs document content |
+| `"What happened in AI news today?"` | `web_search` | Needs current information |
+| `"What is sqrt(144) + 5 * 3?"` | `calculate` | Math expression to evaluate |
+| `"What does the doc say about Q3 revenue, and convert it to EUR at 1.08?"` | `search_documents` → `calculate` | Two sequential tool calls |
+
+---
+
+### Project Structure
+
+```
+Assignment/
+├── main.py                     # FastAPI app entry point
+├── streamlit_app.py            # Streamlit chat UI
+├── requirements.txt
+├── .env.example
+│
+└── app/
+    ├── config.py               # Loads env vars (HF_TOKEN, TAVILY_API_KEY, etc.)
+    ├── session.py              # In-memory conversation history store
+    │
+    ├── routes/
+    │   ├── upload.py           # POST /upload — parse, chunk, embed, store
+    │   └── chat.py             # POST /chat  — run agent, stream SSE
+    │
+    ├── agent/
+    │   ├── graph.py            # LangGraph StateGraph definition
+    │   ├── nodes.py            # agent_node (LLM call) + tools_node
+    │   └── tools_registry.py  # ALL_TOOLS list
+    │
+    ├── rag/
+    │   ├── parser.py           # PDF + .txt parsing
+    │   ├── chunker.py          # 500-char sliding window chunker
+    │   └── vector_store.py     # FAISS index: add, search, persist, load
+    │
+    └── tools/
+        ├── rag_search.py       # search_documents tool (queries FAISS)
+        ├── web_search.py       # web_search tool (Tavily API)
+        └── calculator.py       # calculate tool (safe AST eval)
+```
+
+---
+
 ## Setup
 
 ### 1. Clone and install dependencies

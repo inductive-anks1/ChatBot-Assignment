@@ -1,0 +1,28 @@
+fastapi
+uvicorn[standard]
+python-multipart
+python-dotenv
+
+# LLM + Agent
+langchain
+langchain-huggingface
+langchain-community
+langgraph
+huggingface-hub
+
+# Embeddings + Vector DB
+sentence-transformers
+faiss-cpu
+
+# Document parsing
+pypdf
+
+# Tools
+tavily-python
+
+# Utilities
+httpx
+requests
+
+# Frontend
+streamlit
